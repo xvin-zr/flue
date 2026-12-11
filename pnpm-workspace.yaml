@@ -17,16 +17,16 @@ minimumReleaseAgeExclude:
   # The internal registry gateway omits the "time" metadata field, so the
   # release-age gate cannot evaluate this scope and fails resolution instead.
   - '@cloudflare/*'
-  # The Cloudflare toolchain releases in same-day lockstep (@cloudflare/vite-plugin
-  # peers on the wrangler released with it, which pins workerd/miniflare exactly),
-  # so the gate would tear paired versions apart; the toolchain cadence is the
-  # effective gate.
-  - wrangler
+  # The Cloudflare toolchain releases in same-day lockstep (cf and
+  # @cloudflare/vite-plugin pin the same @cloudflare/config, and the plugin
+  # pins miniflare/workerd exactly), so the gate would tear paired versions
+  # apart; the toolchain cadence is the effective gate.
+  - cf
   - workerd
   - miniflare
   - '@ai-sdk/*'
-  - '@earendil-works/pi-ai'
-  - '@earendil-works/pi-agent-core'
+  # The pi packages release in lockstep from one monorepo.
+  - '@earendil-works/*'
   # Vendor SDKs pinned exactly by @earendil-works/pi-ai; the pi release
   # cadence is the effective gate for these.
   - '@anthropic-ai/sdk'

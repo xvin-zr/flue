@@ -1,5 +1,61 @@
 # Changelog
 
+## 3.0.0-beta.3 - 2026-12-10
+
+### New Features
+
+- **Cloudflare agents can be traced with the Agents SDK's OpenTelemetry tracing.** Export `piHarness` from `cloudflare.ts` with a `tracing` option, and Flue passes it unchanged to the harness of every agent class in the Worker. Each run becomes an `invoke_agent` span named by the agent (`invoke_agent TriageAgent`), with a `chat` span for each model request and an `execute_tool` span for each tool call. The SDK marks this tracing as experimental. Its options and spans are the SDK's, and without the export nothing is traced. See [Trace agent runs](https://beta.flueframework.com/docs/guide/cloudflare-target/#trace-agent-runs) (#982).
+
+  ```ts
+  // src/cloudflare.ts
+  import { env } from 'cloudflare:workers';
+
+  export const piHarness = {
+    tracing: { exporter: env.OTLP }, // an OTLP binding declared in cloudflare.config.ts
+  };
+  ```
+
+### Fixes & Other Changes
+
+- **`flue add` and `flue update` on a prerelease CLI fetch blueprints from `https://beta.flueframework.com/cli/blueprints/`.** A Flue 3 beta CLI read the stable site, which serves the Flue 2 blueprints, so it printed guides that reference removed packages and exports. Stable CLIs still read `https://flueframework.com/cli/blueprints/`.
+- **A built Cloudflare Worker that exports its own Durable Object class from `cloudflare.ts` starts again.** The check that each such class is declared in `worker.exports` ran before the Worker's namespaces existed, so it threw `cloudflare.ts exports the Durable Object class "…", but cloudflare.config.ts declares no namespace for it` even for declared classes, and the Worker failed to start under `vite preview`. The check now uses the classes your `cloudflare.config.ts` declares (#978).
+- **Reopening an agent instance reads only as far back as its newest delivered message.** It loaded up to 50 of the newest entries in full, inline images included, even ones compaction had dropped (#531).
+
+## 3.0.0-beta.2 - 2026-12-09
+
+### Headline changes
+
+- **The Cloudflare target moves from Wrangler to `@cloudflare/vite-plugin` 2, the `cf` CLI, and `cloudflare.config.ts`.** Flue declares every agent's Durable Object in the Worker's `exports`, so the `migrations` history and the generated `FLUE_*_AGENT` bindings are gone; see [`wrangler.jsonc` becomes `cloudflare.config.ts`](https://beta.flueframework.com/docs/guide/migration/#wranglerjsonc-becomes-cloudflareconfigts) in the migration guide before your first `cf deploy`.
+
+### Fixes & Other Changes
+
+- **Gemini tool calls work through the Cloudflare binding.** The binding keeps each Gemini tool call's thought signature and sends it back on the next request, so the tool-result turn no longer fails with 400 / 7003.
+- **`reply.data` includes data parts written by tools that end the run** with `control: { terminate: true }`.
+- **The unknown-provider error says where to register a provider for both the server and `flue run`.**
+
+## 3.0.0-beta.1 - 2026-12-07
+
+Flue 3 is a beta, published to the `next` dist-tag (`npm i @flue/runtime@next`). It rebuilds Flue on [Pi Durable](https://github.com/earendil-works/pi/tree/main/packages/durable): every agent instance is a Pi Durable storage, and conversations, submissions, and runs are Pi's. Agent functions, hooks, routing, and `dispatch(...)` keep their shape. The [migration guide](https://beta.flueframework.com/docs/guide/migration/) covers every change from Flue 2 with before-and-after code, and the beta docs are at [beta.flueframework.com](https://beta.flueframework.com/docs/).
+
+### Headline changes
+
+- **Flue 2 data is not carried over.** Flue 3 reads nothing written by Flue 2; export what you need before upgrading.
+- **Storage.** `db.ts` default-exports a storage that opens one Pi storage per instance: `sqlite(directory)`, `jsonl(directory)`, or `memory()` from `@flue/runtime/node`. The Flue 2 database packages are removed; generate a storage for any other backend with the database blueprint.
+- **Sandboxes are Pi's `ExecutionEnv`,** and the built-in tools are Pi's coding tools (`read`, `write`, `edit`, `bash`).
+- **A new wire protocol and SDK.** `@flue/sdk` and `@flue/react` follow the rebuilt instance HTTP surface: `POST /:id` answers `{ submissionId }`, `GET /:id` serves Pi's conversation view, and `init()` returns the SDK client.
+- **Channels are blueprints.** The `@flue/<provider>` channel packages are removed; `flue add channel <provider>` generates a plain Hono route that calls `dispatch(...)`.
+- **Telemetry is removed.** `observe()`, `instrument()`, `@flue/opentelemetry`, and Cloudflare tracing are gone; background failures go to `onReport()`.
+- **Cloudflare** agents run on the Agents SDK's Pi harness, configured through `flueWorkerConfig()`.
+- **MCP connections** use Pi's MCP client (Streamable HTTP).
+- Updated Pi to 1.8.0.
+
+## 2.3.1 - 2026-11-18
+
+### Fixes & Other Changes
+
+- **Updated `@earendil-works/pi-ai` and `@earendil-works/pi-agent-core` to 1.5.2, fixing builds that picked up pi-ai 1.5.** `@flue/runtime` 2.3.0 imported TypeBox through `@earendil-works/pi-ai`, which stopped re-exporting it in 1.5.0, so a fresh install failed `vite build`. Flue now depends on `typebox` directly and requires pi `^1.5.0`; remove any overrides that held pi at 1.4. If your own code imports `Type` or `Static` from `@earendil-works/pi-ai`, import them from `typebox` instead. Pi now validates tool arguments with its own JSON Schema validator, which coerces a little more (for example `"3"` for a number) and words its validation errors differently. OpenAI-compatible requests with no tools no longer send `"tools": []`; set `compat.requiresToolsWithToolHistory: true` on models behind proxies that require it, such as older LiteLLM versions in front of Anthropic.
+- **Workers AI binding models on the Responses API declare tools the way pi's own OpenAI provider does.** Since pi 1.4, the binding passed a boolean where pi expected a tool-support mode, so a model without deferred tool loading could leave tools added mid-conversation out of its request. Models that support mid-conversation tool additions now declare every tool through `additional_tools` input items.
+
 ## 2.3.0 - 2026-10-12
 
 ### New Features

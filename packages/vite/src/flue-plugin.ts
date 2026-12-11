@@ -18,7 +18,7 @@
  * flueWorkerConfig() })` and `flue()` must precede `cloudflare()` in the
  * plugin array: the sibling's `config` hook invokes Flue's worker-config
  * customizer (see cloudflare-worker-config.ts), which needs flue's completed
- * project resolution and agent scan. The sibling owns the wrangler config,
+ * project resolution and agent scan. The sibling owns `cloudflare.config.ts`,
  * workerd dev, build output, and preview.
  *
  * Virtual modules (resolved only inside graphs this plugin serves):
@@ -27,8 +27,8 @@
  * - `virtual:flue/db`     → the resolved db entry, or a default-adapter stub
  * - `virtual:flue/agents` → the scanned `'use agent'` module set
  * - `virtual:flue/server` → the Node bootstrap (real code in this package)
- * - `virtual:flue/worker` → the generated Cloudflare Worker entry (wrangler
- *   `main`; per-agent Durable Object classes)
+ * - `virtual:flue/worker` → the generated Cloudflare Worker entry (the
+ *   Worker's `entrypoint`; per-agent Durable Object classes)
  */
 import * as fs from 'node:fs';
 import { builtinModules } from 'node:module';
@@ -56,8 +56,11 @@ import {
 	isAgentModulePath,
 	scanAgents,
 } from './agent-scan.ts';
-import { cloudflareAgentsResolverPlugin } from './cloudflare-agents-resolver.ts';
-import { generateCloudflareEntry } from './cloudflare-entry.ts';
+import {
+	cloudflareAgentsResolverPlugin,
+	projectReachesAgents,
+} from './cloudflare-agents-resolver.ts';
+import { cloudflareEntryOptimizeDeps, generateCloudflareEntry } from './cloudflare-entry.ts';
 import {
 	cloudflareOrderingError,
 	type FlueWorkerConfigSource,
@@ -66,8 +69,10 @@ import {
 } from './cloudflare-worker-config.ts';
 import {
 	type DependencyResolverState,
+	flueCloudflareRuntimeDependencyResolverPlugin,
 	flueDependencyResolverPlugin,
 	getUserExternals,
+	isRuntimeInstalled,
 } from './dependency-resolver.ts';
 import { applyDevEnv } from './dev-env.ts';
 import { stackless } from './diagnostics.ts';
@@ -148,23 +153,23 @@ const ENFORCED_DEV_CONFIG_PATHS = ['appType'];
 /** Chrome probes this on every DevTools open; it must never reach user routes. */
 const CHROME_DEVTOOLS_PROBE_PATH = '/.well-known/appspecific/com.chrome.devtools.json';
 
-/** Authored wrangler config basenames the sibling plugin discovers at the root. */
-const AUTHORED_WRANGLER_BASENAMES = ['wrangler.jsonc', 'wrangler.json', 'wrangler.toml'];
+/** The Cloudflare config file the sibling plugin loads from the project root. */
+const CLOUDFLARE_CONFIG_BASENAME = 'cloudflare.config.ts';
 
 /**
  * Dev-server CORS defaults: allow credentialed requests from localhost-family
- * origins only (Vite's own default origin set), and expose the durable-stream
- * coordination headers so separate-origin local SPAs can resume stream
- * offsets. Reflecting arbitrary origins with credentials would let any
+ * origins only (Vite's own default origin set), so separate-origin local
+ * SPAs can reach the agent API. Reflecting arbitrary origins with credentials would let any
  * website drive and read the local agent API through ambient credentials
  * (SameSite=None cookies, cached Basic auth). Non-localhost clients need an
  * explicit `server.cors` override. Deployed servers keep CORS as an
- * application concern.
+ * application concern. `flue-protocol` is exposed so a cross-origin
+ * `@flue/sdk` client can check the server's protocol version.
  */
 const DEV_CORS = {
 	origin: defaultAllowedOrigins,
 	credentials: true,
-	exposedHeaders: ['Stream-Next-Offset', 'Stream-Up-To-Date', 'Location'],
+	exposedHeaders: ['flue-protocol'],
 	maxAge: 86400,
 };
 
@@ -221,13 +226,11 @@ export function flue(config: FlueConfig = {}): Plugin[] {
 	const workerConfigSource: FlueWorkerConfigSource = {
 		configReady: false,
 		isPreview: false,
-		get doBindings() {
-			return state.agents.map((agent) => ({
-				name: agent.bindingName,
-				class_name: agent.className,
-			}));
+		get agentClassNames() {
+			return state.agents.map((agent) => agent.className);
 		},
 		customizerInvoked: false,
+		durableObjectExportNames: [],
 	};
 	registerFlueWorkerConfigSource(workerConfigSource);
 
@@ -309,6 +312,7 @@ export function flue(config: FlueConfig = {}): Plugin[] {
 			workerConfigSource.configReady = false;
 			workerConfigSource.isPreview = state.isPreview;
 			workerConfigSource.customizerInvoked = false;
+			workerConfigSource.durableObjectExportNames = [];
 
 			const ambiguityWarning = flueConfigAmbiguityWarning(loaded.configPath);
 			if (ambiguityWarning) state.pendingWarnings.push(ambiguityWarning);
@@ -341,7 +345,7 @@ export function flue(config: FlueConfig = {}): Plugin[] {
 
 			if (preliminaryTarget === 'cloudflare') {
 				// The sibling plugin resolves its configuration in ITS `config`
-				// hook — reading the user's wrangler config and invoking Flue's
+				// hook — loading the user's cloudflare.config.ts and invoking Flue's
 				// worker-config customizer — which runs after this one only when
 				// flue() precedes cloudflare() in the plugin array. Diagnose the
 				// wrong order here, before the customizer could run against an
@@ -356,11 +360,12 @@ export function flue(config: FlueConfig = {}): Plugin[] {
 				// entry is a virtual module resolved against the user's project
 				// root, so its bare imports resolve from the user's node_modules
 				// natively (the Agents SDK additionally falls back to this
-				// package's pinned copy — see cloudflare-agents-resolver.ts),
+				// package's pinned copy — see cloudflare-agents-resolver.ts;
+				// the pi-ai provider factories resolve through the runtime's
+				// install — see flueCloudflareRuntimeDependencyResolverPlugin),
 				// and externalization would break the workerd module graph. Dev
 				// CORS matches the Node target: workerd requests flow
-				// through Vite's middleware stack, and separate-origin local
-				// clients need the durable-stream coordination headers exposed.
+				// through Vite's middleware stack.
 				return {
 					resolve: { dedupe: RUNTIME_DEDUPE },
 					...(isBuild ? {} : { server: { cors: userConfig.server?.cors ?? DEV_CORS } }),
@@ -431,6 +436,30 @@ export function flue(config: FlueConfig = {}): Plugin[] {
 			} satisfies UserConfig;
 		},
 
+		configEnvironment(_name, environmentConfig, env) {
+			// The sibling plugin seeds each Worker environment's scan entries
+			// with its `main`; the one pointing at the generated entry needs the
+			// real files behind it (see cloudflareEntryOptimizeDeps). Its
+			// `config` hook has already contributed the environments, so this
+			// runs against them.
+			if (!state.cloudflarePrepared || env.command === 'build') return;
+			const entries = environmentConfig.optimizeDeps?.entries;
+			if (!(Array.isArray(entries) ? entries : [entries]).includes(VIRTUAL_WORKER_ENTRY)) return;
+			const app = state.project.app;
+			if (!app) return;
+			return {
+				optimizeDeps: cloudflareEntryOptimizeDeps({
+					root: state.root,
+					appEntry: app,
+					cloudflareEntry: state.project.cloudflare,
+					agents: state.agents,
+					providers: state.project.providers,
+					runtimeInstalled: isRuntimeInstalled(state.root),
+					projectReachesAgents: projectReachesAgents(state.root),
+				}),
+			};
+		},
+
 		configResolved(resolved) {
 			for (const warning of state.pendingWarnings) resolved.logger.warn(warning);
 			state.pendingWarnings = [];
@@ -494,11 +523,14 @@ export function flue(config: FlueConfig = {}): Plugin[] {
 						),
 					);
 				}
+				if (!state.isPreview && !fs.existsSync(path.join(state.root, CLOUDFLARE_CONFIG_BASENAME))) {
+					throw missingCloudflareConfigError();
+				}
 				if (!workerConfigSource.customizerInvoked && !state.isPreview) {
 					throw stackless(
 						new Error(
 							"[flue] The Cloudflare plugin is not receiving Flue's Worker configuration " +
-								'(the generated Worker entry and per-agent Durable Object bindings). Pass ' +
+								'(the generated Worker entry and per-agent Durable Object exports). Pass ' +
 								"Flue's config customizer to cloudflare():\n\n" +
 								"  import { flue, flueWorkerConfig } from '@flue/vite';\n" +
 								'  plugins: [flue(), cloudflare({ config: flueWorkerConfig() })]\n',
@@ -542,8 +574,8 @@ export function flue(config: FlueConfig = {}): Plugin[] {
 				return generateProvidersModule(state.project?.providers);
 			}
 			if (id === RESOLVED_WORKER_ENTRY) {
-				// The Cloudflare Worker entry. The sibling plugin points wrangler
-				// `main` here (via flueWorkerConfig()) and resolves it through
+				// The Cloudflare Worker entry. The sibling plugin points the
+				// Worker's `entrypoint` here (via flueWorkerConfig()) and resolves it through
 				// Vite's plugin pipeline in both dev and build; bare imports in
 				// the generated code resolve against the user's project root.
 				const app = state.project?.app;
@@ -553,7 +585,7 @@ export function flue(config: FlueConfig = {}): Plugin[] {
 					cloudflareEntry: state.project.cloudflare,
 					agents: state.agents,
 					providers: state.project.providers,
-					tracing: state.project.tracing,
+					declaredDurableObjects: workerConfigSource.durableObjectExportNames,
 				});
 			}
 			return undefined;
@@ -625,10 +657,20 @@ export function flue(config: FlueConfig = {}): Plugin[] {
 			const originalClose = server.close.bind(server);
 			server.close = async () => {
 				closedServers.add(server);
+				process.off('SIGINT', closeOnSigint);
 				await controller.close();
 				await state.watchQueue.settled();
 				await originalClose();
 			};
+			// Vite closes the server on SIGTERM but leaves SIGINT to Node's
+			// default, which exits without closing it. Sandbox commands run in
+			// their own process group, so a SIGINT to this process never reaches
+			// them: close the server, and with it every open instance and its
+			// running commands, before exiting. A second SIGINT exits at once.
+			const closeOnSigint = (): void => {
+				void server.close().finally(() => process.exit(130));
+			};
+			if (!server.config.server.middlewareMode) process.once('SIGINT', closeOnSigint);
 
 			const rescan = (): Promise<void> =>
 				state.watchQueue.schedule(async () => {
@@ -717,6 +759,7 @@ export function flue(config: FlueConfig = {}): Plugin[] {
 		markdownImportPlugin(),
 		importTrace.plugin,
 		flueDependencyResolverPlugin(resolverState),
+		flueCloudflareRuntimeDependencyResolverPlugin(state, [RESOLVED_PROVIDERS]),
 		cloudflareAgentsResolverPlugin(state),
 	];
 }
@@ -725,19 +768,16 @@ export function flue(config: FlueConfig = {}): Plugin[] {
 
 /**
  * Cloudflare dev supervision. The sibling plugin runs workerd, serves the
- * app, and owns the wrangler config end to end — it watches the user's
- * authored wrangler file (its `configPath`) and restarts itself on edits.
- * Flue's only dev job is reacting to structural project changes:
+ * app, and owns `cloudflare.config.ts` end to end — it watches the file and
+ * everything it imports, and restarts the dev server when one changes or is
+ * removed. Flue's only dev job is reacting to structural project changes:
  *
  * - A changed agent set (agent file add/remove, directive change, identity
  *   change, module move) or changed entry modules (`app.ts`/`cloudflare.ts`
  *   discovery) restarts the dev server. The restart re-runs flue's `config`
  *   hook (fresh scan) and the sibling's config resolution, which re-invokes
- *   `flueWorkerConfig()` with the new Durable Object bindings and Worker
+ *   `flueWorkerConfig()` with the new Durable Object exports and Worker
  *   entry — the same treatment the sibling gives its own config changes.
- * - An authored wrangler config appearing or disappearing restarts the dev
- *   server (the sibling's watcher covers only `change` events on files that
- *   existed at resolution time).
  * - `flue.config.*` changes restart the dev server (project re-resolution).
  * - Body edits regenerate nothing; the sibling's own module invalidation
  *   serves them.
@@ -809,25 +849,12 @@ function setupCloudflareDevSupervision(options: {
 	const onWatchEvent = (event: string, file: string): void => {
 		if (stopped) return;
 		const filePath = normalizePath(file);
-		// Never react to workerd/wrangler local state (miniflare SQLite and
-		// friends can live under the source root when sourceRoot == root).
-		if (filePath.startsWith(`${normalizedRoot}/.wrangler/`)) return;
+		// Never react to the sibling's local state and output (miniflare SQLite,
+		// generated types, Build Output), which live under the source root
+		// when sourceRoot == root.
+		if (filePath.startsWith(`${normalizedRoot}/.cloudflare/`)) return;
 		if (isFlueConfigPath(filePath, state)) {
 			logger.info('[flue] flue.config changed; restarting the dev server.');
-			requestRestart(server);
-			return;
-		}
-		// An authored wrangler config appearing or disappearing is a
-		// structural change the sibling cannot see: its config watcher covers
-		// only `change` events on files that existed at resolution time.
-		// (Edits to an existing file stay the sibling's job.)
-		if (
-			(event === 'add' || event === 'unlink') &&
-			AUTHORED_WRANGLER_BASENAMES.some((basename) => filePath === `${normalizedRoot}/${basename}`)
-		) {
-			logger.info(
-				`[flue] ${path.basename(filePath)} was ${event === 'add' ? 'created' : 'removed'}; restarting the dev server.`,
-			);
 			requestRestart(server);
 			return;
 		}
@@ -892,6 +919,23 @@ function dbOnCloudflareError(): Error {
 }
 
 /**
+ * Without the file, the sibling falls back to a default Worker for
+ * `vite dev`/`vite build`, but every `cf` project command would instead run
+ * Cloudflare's automatic configuration and write a config of its own.
+ */
+function missingCloudflareConfigError(): Error {
+	return stackless(
+		new Error(
+			`[flue] The Cloudflare target needs a ${CLOUDFLARE_CONFIG_BASENAME} at the project root. Create it with:\n\n` +
+				`  import { defineConfig } from 'cf/config';\n` +
+				`  export default defineConfig({\n` +
+				`    worker: { name: 'my-app', compatibilityDate: '2026-12-01' },\n` +
+				`  });\n`,
+		),
+	);
+}
+
+/**
  * Warn when the discovered config file has same-directory siblings that the
  * basename priority silently loses to it — a stray `flue.config.js` next to a
  * `flue.config.ts` is a support ticket waiting to happen.
@@ -941,7 +985,7 @@ function generateScannedAgentsModule(agents: readonly AgentScanResult[]): string
 	const entries = agents
 		.map(
 			(agent) =>
-				`\t{ identity: ${JSON.stringify(agent.identity)}, agent: ${varByPath.get(normalizePath(agent.filePath))}[${JSON.stringify(agent.exportName)}] },`,
+				`\t{ agentName: ${JSON.stringify(agent.agentName)}, agent: ${varByPath.get(normalizePath(agent.filePath))}[${JSON.stringify(agent.exportName)}] },`,
 		)
 		.join('\n');
 	return `// Generated by @flue/vite — the scanned 'use agent' agent set.\n${imports}\nexport const scannedAgents = [\n${entries}\n];\n`;
@@ -956,7 +1000,7 @@ function agentSetChanged(
 		(agent, index) =>
 			agent.filePath !== next[index]?.filePath ||
 			agent.exportName !== next[index]?.exportName ||
-			agent.identity !== next[index]?.identity,
+			agent.agentName !== next[index]?.agentName,
 	);
 }
 

@@ -24,7 +24,7 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { AGENT_IDENTITY_PATTERN } from '@flue/runtime/internal';
+import { AGENT_NAME_PATTERN } from '@flue/runtime/internal';
 import { glob } from 'tinyglobby';
 import { parseAstAsync } from 'vite';
 
@@ -48,13 +48,13 @@ const DEFAULT_SCAN_PATTERNS = ['**/*.{ts,mts,js,mjs}'];
 
 /**
  * Directories that never contain authored agent modules: installed
- * dependencies and build output. Generated directories (`.wrangler`,
+ * dependencies and build output. Generated directories (`.cloudflare`,
  * `.flue`, …) and other dotfiles/dot-directories are excluded by
  * tinyglobby's default `dot: false`, but the Flue-adjacent ones are listed
  * explicitly so an `agents` override with `dot: true` semantics can never
  * resurrect them.
  */
-const EXCLUDED_DIRECTORY_PATTERNS = ['**/node_modules/**', '**/dist/**', '**/.wrangler/**'];
+const EXCLUDED_DIRECTORY_PATTERNS = ['**/node_modules/**', '**/dist/**', '**/.cloudflare/**'];
 
 export interface ScanAgentsOptions {
 	/** Absolute path to the project source root the scan runs over. */
@@ -75,22 +75,20 @@ export interface AgentScanResult {
 	/** The export the agent function rides (`'default'` for default exports). */
 	readonly exportName: string;
 	/**
-	 * The agent's durable identity: the `agentName` static override when
+	 * The agent's name, its durable identity: the `agentName` static override when
 	 * assigned, else the exported function's name. Keys durable storage on
 	 * both targets.
 	 */
-	readonly identity: string;
+	readonly agentName: string;
 	/** Generated Durable Object class name, e.g. `FlueIssueTriageAgent`. */
 	readonly className: string;
-	/** Generated Durable Object binding name, e.g. `FLUE_ISSUE_TRIAGE_AGENT`. */
-	readonly bindingName: string;
 }
 
 /** Base class for structured `scanAgents()` failures. */
 class AgentScanError extends Error {
 	constructor(message: string, options?: ErrorOptions) {
 		super(message, options);
-		// Every scan failure is an expected user mistake (duplicate identity,
+		// Every scan failure is an expected user mistake (duplicate agent name,
 		// bad agent name, broken module): the message is the diagnostic, and a
 		// framework stack under it buries the fix.
 		this.stack = this.message;
@@ -98,17 +96,20 @@ class AgentScanError extends Error {
 }
 
 /** Two or more scanned agents resolve to the same identity. */
-export class DuplicateAgentIdentityError extends AgentScanError {
+export class DuplicateAgentNameError extends AgentScanError {
 	readonly duplicates: ReadonlyArray<{
-		readonly identity: string;
+		readonly agentName: string;
 		readonly filePaths: readonly string[];
 	}>;
 
 	constructor(
-		duplicates: ReadonlyArray<{ readonly identity: string; readonly filePaths: readonly string[] }>,
+		duplicates: ReadonlyArray<{
+			readonly agentName: string;
+			readonly filePaths: readonly string[];
+		}>,
 	) {
 		const list = duplicates
-			.map(({ identity, filePaths }) => `"${identity}" (${filePaths.join(', ')})`)
+			.map(({ agentName, filePaths }) => `"${agentName}" (${filePaths.join(', ')})`)
 			.join('; ');
 		super(
 			`[flue] Duplicate agent identit${duplicates.length === 1 ? 'y' : 'ies'} among 'use agent' modules: ${list}. ` +
@@ -123,22 +124,22 @@ export class DuplicateAgentIdentityError extends AgentScanError {
 /** Two distinct agent identities fold to the same generated durable identifier. */
 export class AgentIdentifierCollisionError extends AgentScanError {
 	readonly collisions: ReadonlyArray<{
-		/** The colliding generated name (a DO class or binding name). */
+		/** The colliding generated Durable Object class name. */
 		readonly identifier: string;
-		readonly agents: ReadonlyArray<{ readonly identity: string; readonly filePath: string }>;
+		readonly agents: ReadonlyArray<{ readonly agentName: string; readonly filePath: string }>;
 	}>;
 
 	constructor(
 		collisions: ReadonlyArray<{
 			readonly identifier: string;
-			readonly agents: ReadonlyArray<{ readonly identity: string; readonly filePath: string }>;
+			readonly agents: ReadonlyArray<{ readonly agentName: string; readonly filePath: string }>;
 		}>,
 	) {
 		const list = collisions
 			.map(
 				({ identifier, agents }) =>
 					`${identifier} from ${agents
-						.map(({ identity, filePath }) => `"${identity}" (${filePath})`)
+						.map(({ agentName, filePath }) => `"${agentName}" (${filePath})`)
 						.join(' and ')}`,
 			)
 			.join('; ');
@@ -153,7 +154,7 @@ export class AgentIdentifierCollisionError extends AgentScanError {
 }
 
 /** The same local function is exported under two different agent names. */
-export class DuplicateAgentExportError extends AgentScanError {
+class DuplicateAgentExportError extends AgentScanError {
 	readonly filePath: string;
 	readonly functionName: string;
 	readonly exportNames: readonly string[];
@@ -172,28 +173,28 @@ export class DuplicateAgentExportError extends AgentScanError {
 }
 
 /** A scanned agent's identity (function name or `agentName` override) is invalid. */
-export class InvalidAgentIdentityError extends AgentScanError {
+export class InvalidAgentNameError extends AgentScanError {
 	readonly invalidAgents: ReadonlyArray<{
-		readonly identity: string;
+		readonly agentName: string;
 		readonly filePath: string;
 	}>;
 
 	constructor(
-		invalidAgents: ReadonlyArray<{ readonly identity: string; readonly filePath: string }>,
+		invalidAgents: ReadonlyArray<{ readonly agentName: string; readonly filePath: string }>,
 	) {
 		const list = invalidAgents
-			.map(({ identity, filePath }) => `${filePath} (agent: ${identity})`)
+			.map(({ agentName, filePath }) => `${filePath} (agent: ${agentName})`)
 			.join(', ');
 		super(
 			`[flue] Agent identities (the exported function name, or its \`agentName\` static override) must match ` +
-				`${AGENT_IDENTITY_PATTERN} so generated durable identifiers remain predictable. Invalid agent(s): ${list}.`,
+				`${AGENT_NAME_PATTERN} so generated durable identifiers remain predictable. Invalid agent(s): ${list}.`,
 		);
 		this.invalidAgents = invalidAgents;
 	}
 }
 
 /** An agent's `agentName` static is assigned in a form the build cannot read statically. */
-export class InvalidAgentNameStaticError extends AgentScanError {
+class InvalidAgentNameStaticError extends AgentScanError {
 	readonly filePath: string;
 
 	constructor(filePath: string, agentName: string, position: { line: number; column: number }) {
@@ -222,7 +223,7 @@ export class AnonymousAgentExportError extends AgentScanError {
 }
 
 /** A `'use agent'` module exports no agents (no capitalized exported functions). */
-export class NoAgentExportsError extends AgentScanError {
+class NoAgentExportsError extends AgentScanError {
 	readonly filePath: string;
 
 	constructor(filePath: string) {
@@ -236,7 +237,7 @@ export class NoAgentExportsError extends AgentScanError {
 }
 
 /** A `'use agent'` candidate module could not be parsed. */
-export class AgentModuleParseError extends AgentScanError {
+class AgentModuleParseError extends AgentScanError {
 	readonly filePath: string;
 
 	constructor(filePath: string, cause: unknown) {
@@ -289,15 +290,14 @@ export async function scanAgents(options: ScanAgentsOptions): Promise<AgentScanR
 			results.push({
 				filePath,
 				exportName: agent.exportName,
-				identity: agent.identity,
-				className: agentClassName(agent.identity),
-				bindingName: agentBindingName(agent.identity),
+				agentName: agent.agentName,
+				className: agentClassName(agent.agentName),
 			});
 		}
 	}
 
-	assertValidIdentities(results);
-	assertUniqueIdentities(results);
+	assertValidAgentNames(results);
+	assertUniqueAgentNames(results);
 	assertUniqueDurableIdentifiers(results);
 	return results;
 }
@@ -308,13 +308,8 @@ export function isAgentModulePath(filePath: string): boolean {
 }
 
 /** `Flue<PascalCase>Agent` — matches the Cloudflare codegen exactly. */
-export function agentClassName(identity: string): string {
-	return `Flue${pascalCaseName(identity)}Agent`;
-}
-
-/** `FLUE_<SNAKE_UPPER>_AGENT` — camel boundaries split, so `IssueTriage` → `FLUE_ISSUE_TRIAGE_AGENT`. */
-export function agentBindingName(identity: string): string {
-	return `FLUE_${snakeUpperName(identity)}_AGENT`;
+function agentClassName(agentName: string): string {
+	return `Flue${pascalCaseName(agentName)}Agent`;
 }
 
 function pascalCaseName(name: string): string {
@@ -322,13 +317,6 @@ function pascalCaseName(name: string): string {
 		.split(/[-_]/)
 		.map((part) => part.charAt(0).toUpperCase() + part.slice(1))
 		.join('');
-}
-
-function snakeUpperName(name: string): string {
-	return name
-		.replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-		.replace(/-/g, '_')
-		.toUpperCase();
 }
 
 function comparePaths(a: string, b: string): number {
@@ -392,7 +380,7 @@ export interface AgentExportScan {
 	/** The function's local (source-level) name. */
 	readonly functionName: string;
 	/** `agentName` static override when assigned, else the exported name. */
-	readonly identity: string;
+	readonly agentName: string;
 }
 
 /** One candidate module's scan: directive membership plus its agents. */
@@ -655,7 +643,7 @@ function collectModuleAgents(
 	return agents.map((agent) => ({
 		exportName: agent.exportName,
 		functionName: agent.functionName,
-		identity:
+		agentName:
 			overrides.get(agent.functionName) ??
 			(agent.exportName === 'default' ? agent.functionName : agent.exportName),
 	}));
@@ -692,56 +680,51 @@ async function scanAgentModuleFile(filePath: string): Promise<AgentModuleScan> {
 	return scanAgentModuleCode(code, filePath);
 }
 
-function assertValidIdentities(results: readonly AgentScanResult[]): void {
+function assertValidAgentNames(results: readonly AgentScanResult[]): void {
 	const invalidAgents = results
-		.filter((result) => !AGENT_IDENTITY_PATTERN.test(result.identity))
-		.map(({ identity, filePath }) => ({ identity, filePath }));
-	if (invalidAgents.length > 0) throw new InvalidAgentIdentityError(invalidAgents);
+		.filter((result) => !AGENT_NAME_PATTERN.test(result.agentName))
+		.map(({ agentName, filePath }) => ({ agentName, filePath }));
+	if (invalidAgents.length > 0) throw new InvalidAgentNameError(invalidAgents);
 }
 
-function assertUniqueIdentities(results: readonly AgentScanResult[]): void {
-	const byIdentity = new Map<string, string[]>();
+function assertUniqueAgentNames(results: readonly AgentScanResult[]): void {
+	const byAgentName = new Map<string, string[]>();
 	for (const result of results) {
-		const filePaths = byIdentity.get(result.identity) ?? [];
+		const filePaths = byAgentName.get(result.agentName) ?? [];
 		filePaths.push(`${result.filePath}#${result.exportName}`);
-		byIdentity.set(result.identity, filePaths);
+		byAgentName.set(result.agentName, filePaths);
 	}
-	const duplicates = [...byIdentity]
+	const duplicates = [...byAgentName]
 		.filter(([, filePaths]) => filePaths.length > 1)
-		.map(([identity, filePaths]) => ({ identity, filePaths }));
-	if (duplicates.length > 0) throw new DuplicateAgentIdentityError(duplicates);
+		.map(([agentName, filePaths]) => ({ agentName, filePaths }));
+	if (duplicates.length > 0) throw new DuplicateAgentNameError(duplicates);
 }
 
 /**
  * Distinct identities must not fold to the same generated Durable Object
- * identifier: agentClassName()/agentBindingName() are lossy (case and
- * kebab/camel folding), and a collision emits the same `export const` twice
- * in the generated worker entry and duplicate wrangler DO bindings — cryptic
- * build failures with no pointer to the identity clash. Class and binding
- * names fold differently (`AB` and `Ab` share only a binding name), so each
- * is checked independently.
+ * class name: agentClassName() is lossy (kebab/camel folding), and a
+ * collision emits the same `export const` twice in the generated worker
+ * entry — a cryptic build failure with no pointer to the identity clash.
  */
 function assertUniqueDurableIdentifiers(results: readonly AgentScanResult[]): void {
+	const byClassName = new Map<string, AgentScanResult[]>();
+	for (const result of results) {
+		const group = byClassName.get(result.className) ?? [];
+		group.push(result);
+		byClassName.set(result.className, group);
+	}
 	const collisions: Array<{
 		identifier: string;
-		agents: Array<{ identity: string; filePath: string }>;
+		agents: Array<{ agentName: string; filePath: string }>;
 	}> = [];
-	for (const key of ['className', 'bindingName'] as const) {
-		const byIdentifier = new Map<string, AgentScanResult[]>();
-		for (const result of results) {
-			const group = byIdentifier.get(result[key]) ?? [];
-			group.push(result);
-			byIdentifier.set(result[key], group);
-		}
-		for (const [identifier, group] of byIdentifier) {
-			// Same-identity duplicates were already rejected above; only distinct
-			// identities folding together are collisions.
-			if (new Set(group.map((result) => result.identity)).size < 2) continue;
-			collisions.push({
-				identifier,
-				agents: group.map(({ identity, filePath }) => ({ identity, filePath })),
-			});
-		}
+	for (const [identifier, group] of byClassName) {
+		// Same-identity duplicates were already rejected above; only distinct
+		// identities folding together are collisions.
+		if (new Set(group.map((result) => result.agentName)).size < 2) continue;
+		collisions.push({
+			identifier,
+			agents: group.map(({ agentName, filePath }) => ({ agentName, filePath })),
+		});
 	}
 	if (collisions.length > 0) throw new AgentIdentifierCollisionError(collisions);
 }
