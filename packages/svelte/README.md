@@ -5,10 +5,10 @@ Community-maintained, **unofficial** Svelte adapter for Flue; not published or s
 Svelte 5 bindings for live Flue agent conversations. `useFlueAgent()` is the `@flue/sdk` conversation store (`createConversation()`) behind Svelte 5 runes.
 
 ```sh
-pnpm add flue-svelte @flue/sdk@3.0.0-beta.1
+pnpm add flue-svelte @flue/sdk@3.0.0-beta.3
 ```
 
-Requires Svelte `^5.3.0` and `@flue/sdk@3.0.0-beta.1`.
+Requires Svelte `^5.3.0` and `@flue/sdk@3.0.0-beta.3`.
 
 ## `useFlueAgent()`
 
