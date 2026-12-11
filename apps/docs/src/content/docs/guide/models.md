@@ -158,13 +158,13 @@ Don't commit `.env` files.
 Deployed servers read only the real environment and do not load `.env` files:
 
 - **Node.js**: supply keys as process environment variables through your host's secret mechanism. See [Environment and secrets](/docs/guide/node-target/#environment-and-secrets).
-- **Cloudflare**: add each key as a Worker secret (`npx wrangler secret put ANTHROPIC_API_KEY`); locally, `.dev.vars` plays the `.env` role. See the [Cloudflare deploy guide](/docs/ecosystem/deploy/cloudflare/).
+- **Cloudflare**: declare each key as a secret in `cloudflare.config.ts` (`ANTHROPIC_API_KEY: bindings.secret()`) and upload its value with `cf deploy --secrets-file .env`. Locally, the declared secrets come from `.env` or `.dev.vars`. See the [Cloudflare deploy guide](/docs/ecosystem/deploy/cloudflare/).
 
 When the environment-variable convention doesn't fit, such as a gateway with its own credential or a secret manager that returns the value in code, declare the credential on a [custom provider](#custom-providers). A provider's `auth.apiKey.resolve()` returns whatever your code produces and runs per request, so rotating credentials work.
 
 ## Custom providers
 
-Providers are [Pi](https://pi.dev/docs/latest/providers)'s own objects, and Flue accepts them directly: build one with Pi's `createProvider()` (or any provider factory) and hand it to `setProvider()` at module top level in `app.ts`, before any agent runs. Since your code now imports Pi directly, add `@earendil-works/pi-ai` to your project's dependencies at the exact version `@flue/runtime` depends on (listed in its `package.json`), so your project and Flue share one copy. The `Provider` type is re-exported from `@flue/runtime`. Registrations are keyed by the provider's `id`, and each call replaces that ID's previous provider, including a built-in. To override `anthropic`, register your own provider under that ID. [`flue run`](/docs/cli/run/) loads only the agent module and never `app.ts`, so when an agent must also work under `flue run`, put the registration in the agent module.
+Providers are [Pi](https://pi.dev/docs/latest/providers)'s own objects, and Flue accepts them directly: build one with Pi's `createProvider()` (or any provider factory) and hand it to `setProvider()` at module top level in `app.ts`, before any agent runs. Since your code now imports Pi directly, add `@earendil-works/pi-ai` to your project's dependencies at the exact version `@flue/runtime` depends on (listed in its `package.json`), so your project and Flue share one copy. The `Provider` type is re-exported from `@flue/runtime`. Registrations are keyed by the provider's `id`, and each call replaces that ID's previous provider, including a built-in. To override `anthropic`, register your own provider under that ID. [`flue run`](/docs/cli/run/) loads only the agent module and never `app.ts`, so when an agent must also work under `flue run`, put the registration in the agent module, or in a [shared module](#sharing-a-registration-with-flue-run) the agent imports.
 
 Any OpenAI- or Anthropic-compatible endpoint works. Here's a local Ollama server:
 
@@ -230,6 +230,26 @@ setProvider(
 
 The agents' specifiers (`anthropic/claude-sonnet-4-6`) don't change, and cost, context-window, and capability metadata come from the catalog. Pi's provider protocol also supports OAuth, dynamic model discovery, and custom wire protocols through the `api` field, all documented in [Pi's provider guide](https://pi.dev/docs/latest/providers#custom-providers). Flue's own contract is in the [Provider API reference](/docs/reference/provider-api/).
 
+### Sharing a registration with `flue run`
+
+To register a provider once for both the server and [`flue run`](/docs/cli/run/), call `setProvider()` at top level in a module of its own and import it from `app.ts` and from each agent module that uses the provider. A module evaluates once per process, so the server registers it once:
+
+```ts title="src/providers.ts"
+import { setProvider } from '@flue/runtime';
+
+setProvider(/* createProvider({ id: 'ollama', ... }) as above */);
+```
+
+```ts title="src/agents/local-assistant.ts"
+'use agent';
+import '../providers.ts';
+import { useModel } from '@flue/runtime';
+```
+
+```ts title="src/app.ts"
+import './providers.ts';
+```
+
 ## Cloudflare Workers AI (Cloudflare only)
 
 On the Cloudflare target, the `cloudflare` provider ID is registered automatically and runs models on [Workers AI](https://developers.cloudflare.com/workers-ai/) with no API key or external account. Authorization and billing follow the Worker, including the [Workers AI pricing and daily free allocation](https://developers.cloudflare.com/workers-ai/platform/pricing/):
@@ -241,15 +261,18 @@ export function Assistant() {
 }
 ```
 
-Declare the `AI` binding the provider uses in your project's Wrangler configuration:
+Declare the `AI` binding the provider uses in your project's `cloudflare.config.ts`:
 
-```jsonc title="wrangler.jsonc"
-{
-  "$schema": "./node_modules/wrangler/config-schema.json",
-  "ai": {
-    "binding": "AI",
+```ts title="cloudflare.config.ts"
+import { bindings, defineConfig } from 'cf/config';
+
+export default defineConfig({
+  worker: {
+    name: 'my-flue-worker',
+    compatibilityDate: '2026-06-01',
+    env: { AI: bindings.ai() },
   },
-}
+});
 ```
 
 Everything after `cloudflare/` is the model ID. That can be a Workers AI model ID such as `@cf/moonshotai/kimi-k2.6`, or a binding-supported AI Gateway model ID such as `openai/gpt-5.5` when the Worker should reach that model through Cloudflare's gateway. `cloudflare/openai/gpt-5.5` bills through Cloudflare, and plain `openai/gpt-5.5` uses Flue's direct OpenAI provider and its API key.

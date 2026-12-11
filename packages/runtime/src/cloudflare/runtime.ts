@@ -14,7 +14,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Context } from '@earendil-works/chord/context';
-import { Harness, type Storage, type Wake } from '@earendil-works/pi-durable';
+import { Harness, type HarnessOptions, type Storage, type Wake } from '@earendil-works/pi-durable';
 import {
 	AgentNotRegisteredError,
 	InvalidRequestError,
@@ -47,8 +47,6 @@ export interface CloudflareContext {
 }
 
 export interface FlueDurableObjectIdentity {
-	/** Wrangler binding name, e.g. "FLUE_SUPPORT_AGENT". */
-	bindingName: string;
 	/** Durable Object class name, e.g. "FlueSupportAgent". */
 	className: string;
 	/** Instance name passed to idFromName/getByName. */
@@ -96,7 +94,7 @@ export function getDurableObjectContainer(): Container {
 	const { container, identity } = currentContext('getDurableObjectContainer');
 	if (!container) {
 		throw new Error(
-			`[flue] The Durable Object class ${identity.className} has no container. Add a "containers" entry with "class_name": "${identity.className}" to wrangler.jsonc.`,
+			`[flue] The Durable Object class ${identity.className} has no container. Attach one in cloudflare.config.ts: worker.exports.${identity.className} = exports.durableObject({ storage: 'sqlite', container }), with the container listed in "containers".`,
 		);
 	}
 	return container;
@@ -120,7 +118,7 @@ export function getDurableObjectContainer(): Container {
 export interface CloudflareRuntimeOptions {
 	/** The Worker's agent set. */
 	agents: AgentSet;
-	/** The Durable Object namespace (the binding) hosting `agentName`'s instances. */
+	/** The Durable Object namespace hosting `agentName`'s instances. */
 	namespace(agentName: string): DurableObjectNamespace;
 }
 
@@ -260,21 +258,37 @@ export interface PiHarnessLike {
 	dispose(): Promise<void>;
 }
 
-export type PiHarnessClass = new (options: {
+export type PiHarnessClass<Tracing = unknown> = new (options: {
 	harness: (context: {
 		storage: Storage;
 		context: Context;
 		onWake: (wake: Wake) => void;
+		/**
+		 * `Harness.open`'s options with what PiHarness adds: `onWake`, and its
+		 * `tracing`. From agents 0.35; older releases pass none.
+		 */
+		instrument?: (options: HarnessOptions) => HarnessOptions;
 	}) => Promise<Harness>;
+	/**
+	 * The agent's name in PiHarness's traces (`gen_ai.agent.name`). Its
+	 * default is the class name, which is `FlueAgent` for every agent.
+	 */
+	agentName?: string;
+	/** PiHarness's own `tracing` option (experimental in the agents SDK). */
+	tracing?: Tracing;
 }) => PiHarnessLike;
 
-export interface FlueAgentClassOptions {
+export interface FlueAgentClassOptions<Tracing = unknown> {
 	Agent: AgentHostClass;
-	PiHarness: PiHarnessClass;
+	PiHarness: PiHarnessClass<Tracing>;
 	agent: Agent;
 	agentName: string;
 	className: string;
-	bindingName: string;
+	/**
+	 * The app's `tracing` for PiHarness (from `cloudflare.ts`'s `piHarness`
+	 * export), passed through unchanged. Omitted, PiHarness gets none.
+	 */
+	tracing?: Tracing;
 }
 
 /**
@@ -301,8 +315,10 @@ function unsupportedAgents(api: string): Error {
 	);
 }
 
-export function createFlueAgentClass(options: FlueAgentClassOptions): AgentHostClass {
-	const { Agent: Base, PiHarness, agent, agentName, className, bindingName } = options;
+export function createFlueAgentClass<Tracing>(
+	options: FlueAgentClassOptions<Tracing>,
+): AgentHostClass {
+	const { Agent: Base, PiHarness, agent, agentName, className, tracing } = options;
 	for (const name of AGENT_METHODS) {
 		if (typeof Base.prototype[name] !== 'function') throw unsupportedAgents(`Agent.${name}()`);
 	}
@@ -326,7 +342,12 @@ export function createFlueAgentClass(options: FlueAgentClassOptions): AgentHostC
 			const replacing = replaced?.();
 			this.#replacing = replacing;
 			this.#pi = new PiHarness({
-				harness: async ({ storage, context, onWake }) => {
+				// Traces name runs by the agent's identity (its function name or
+				// `agentName` static), not by this class, whose name is the same
+				// for every agent.
+				agentName,
+				...(tracing === undefined ? {} : { tracing }),
+				harness: async ({ storage, context, onWake, instrument }) => {
 					const setup = FlueInstance.setup({
 						agent,
 						agentName,
@@ -349,7 +370,14 @@ export function createFlueAgentClass(options: FlueAgentClassOptions): AgentHostC
 					await this.#harnessClosing;
 					let harness: Harness | undefined;
 					try {
-						harness = await Harness.open(storage, FlueInstance.harnessOptions(setup), context);
+						// `instrument` adds PiHarness's tracing, when the app set one.
+						// agents before 0.35 have neither, and get the options as they are.
+						const harnessOptions = FlueInstance.harnessOptions(setup);
+						harness = await Harness.open(
+							storage,
+							typeof instrument === 'function' ? instrument(harnessOptions) : harnessOptions,
+							context,
+						);
 						const opened = harness;
 						const instance = await FlueInstance.attach(opened, storage, setup, context);
 						this.#instance = instance;
@@ -477,7 +505,6 @@ export function createFlueAgentClass(options: FlueAgentClassOptions): AgentHostC
 		#enter<T>(fn: () => T): T {
 			const context: CloudflareContext = {
 				identity: {
-					bindingName,
 					className,
 					name: this.#id,
 					id: this.ctx.id.toString(),
