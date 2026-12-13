@@ -21,15 +21,27 @@
 			"cache": false
 		},
 		"build": {
-			"dependsOn": ["^build"]
+			"dependsOn": ["^build"],
+			"outputs": ["dist/**"]
 		},
 		"apps-www#build": {
 			"dependsOn": ["^build"],
-			"inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/blueprints/**"]
+			"inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/blueprints/**"],
+			"outputs": ["dist/**"]
 		},
-		"//#check:lint": {},
+		// knip loads the examples' vite configs, which import the built @flue/vite and @flue/runtime.
+		"//#check:lint": {
+			"dependsOn": ["@flue/vite#build"]
+		},
 		"check:types": {
 			"dependsOn": ["build", "^build", "^check:types"],
+			"outputLogs": "errors-only"
+		},
+		// The check bar skips building examples/assistant (filtered out in the root
+		// check script): its vite build runs
+		// docker build for the sandbox image. Its type check needs only its deps.
+		"assistant#check:types": {
+			"dependsOn": ["^build", "^check:types"],
 			"outputLogs": "errors-only"
 		},
 		"test": {

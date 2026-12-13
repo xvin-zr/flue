@@ -89,7 +89,8 @@ section {
 	font-size: 0.8rem;
 }
 
-.status.streaming {
+.status.streaming,
+.status.running {
 	color: #0d5e3a;
 	background: #dff5e8;
 }
@@ -108,6 +109,10 @@ section {
 	padding: 1rem;
 	border-radius: 0.75rem;
 	background: #f5f7f5;
+}
+
+.load-earlier {
+	justify-self: center;
 }
 
 .message {
@@ -157,6 +162,10 @@ input {
 	margin: 1rem 0 0;
 	padding: 0.8rem 1rem;
 	border-radius: 0.65rem;
+}
+
+pre {
+	overflow: auto;
 }
 
 @media (max-width: 560px) {
