@@ -591,7 +591,7 @@ Connections use Pi's MCP client (`@earendil-works/pi-mcp`) over Streamable HTTP.
 
 ## MCP tools
 
-A connected server's tools reach the model as Pi tools, built from its `tools/list` entries. They are agent tools like `useTool` mounts, so a Pi extension's `beforeTool` and `afterTool` hooks, mounted with [`useExtension()`](/docs/reference/agent-hooks-api/#useextension), see their calls by name.
+A connected server's tools reach the model as Pi tools, built from its `tools/list` entries. They are agent tools like `useTool` mounts, so a Pi extension's `beforeTool` and `afterTool` hooks, mounted with [`useExtension()`](/docs/reference/agent-hooks-api/#useextension), see their calls by name. The [MCP guide](/docs/guide/mcp/#change-mcp-tool-results) shows how to change their results and call them from your own tools.
 
 - Names come from pi-mcp's `createMcpToolName()`: `mcp__<server>__<tool>`, with every character outside `[A-Za-z0-9_]` (`-` included) replaced by `_`. A name over 64 characters is cut to 55 characters followed by `_` and the first 8 hex digits of a SHA-256 hash of the server and tool names. Tools of one server whose names sanitize to the same name all get the hash suffix, whatever their order in the listing. For example, `create-issue` on `issue-tracker` becomes `mcp__issue_tracker__create_issue`, and `read/value` and `read value` on `catalog` become `mcp__catalog__read_value_21d361cb` and `mcp__catalog__read_value_b51ec16e`.
 - Descriptions carry the server's tool description, preceded by the original tool and server names when the tool's name differs from `mcp__<server>__<tool>`.

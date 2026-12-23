@@ -6,7 +6,7 @@ lastReviewedAt: 2026-10-17
 
 [MCP](https://modelcontextprotocol.io) (Model Context Protocol) is an open standard for connecting AI agents to external services. Connecting an agent to an MCP server gives it the server's tools, so you don't write a [tool](/docs/guide/tools/) for every Linear, Notion, or GitHub action the agent needs.
 
-This guide covers connecting to a server with `useMcpConnection()`, managing authentication, configuring the connection, and gating its tools.
+This guide covers connecting to a server with `useMcpConnection()`, managing authentication, configuring the connection, gating its tools, changing their results, and calling them from your own tools.
 
 ## Connect to an MCP server
 
@@ -179,8 +179,133 @@ export function ProjectAssistant() {
 
 A blocked call doesn't reach the server; the model reads the `block` message as the call's error result.
 
+## Change MCP tool results
+
+An `afterTool` hook replaces a call's result before the model reads it. Return `undefined` to keep the result as it is. This extension masks email addresses in the text a Linear tool returns:
+
+```ts
+import { defineExtension, hook, ToolTask } from '@earendil-works/pi-durable';
+
+const redactEmails = defineExtension({
+  name: 'redact-emails',
+  hooks: [
+    hook(ToolTask, {
+      afterTool: (call, result) => {
+        if (!call.name.startsWith('mcp__linear__') || !result.output) return undefined;
+        return {
+          ...result,
+          output: result.output.map((part) =>
+            part.type === 'text'
+              ? { ...part, text: part.text.replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, '[email]') }
+              : part,
+          ),
+        };
+      },
+    }),
+  ],
+});
+```
+
+Mount it with `useExtension(redactEmails)` next to `useMcpConnection()`. `afterTool` also runs on the error results Pi writes itself, such as a blocked call's.
+
+To handle one tool in a single place, a Pi `wrapTool()` in an extension's `wraps` replaces the tool with the one its wrapper returns. `wrapTool()` reads only the `name` of the tool you pass, so name the MCP tool, which Flue registers when a message is delivered. The wrapper receives the registered tool, including its `parameters` (the server's input schema), and its `execute` can check the arguments before calling the original:
+
+```ts
+import { defineExtension, type ToolRegistration, wrapTool } from '@earendil-works/pi-durable';
+
+const getIssue = { name: 'mcp__linear__get_issue' } as ToolRegistration;
+
+const hideSecurityIssues = defineExtension({
+  name: 'hide-security-issues',
+  wraps: [
+    wrapTool(getIssue, (tool) => ({
+      ...tool,
+      async execute(args, api, context) {
+        const { id } = args as { id: string };
+        if (id.startsWith('SEC-')) {
+          return {
+            output: [{ type: 'text', text: 'Security issues are private.' }],
+            isError: true,
+          };
+        }
+        return tool.execute(args, api, context);
+      },
+    })),
+  ],
+});
+```
+
+## Call MCP tools from your own tools
+
+To call MCP tools from a tool of your own, write it as a tool of a Pi extension. Its `execute` receives Pi's tool API, and `api.executeTool()` calls any of the agent's tools by name, MCP tools included:
+
+```ts
+import { defineExtension, defineTool } from '@earendil-works/pi-durable';
+import { obj, str } from '@earendil-works/pi-schema';
+
+const asText = (value: unknown) =>
+  typeof value === 'string' ? value : value === undefined ? '' : JSON.stringify(value);
+
+const issueDigest = defineExtension({
+  name: 'issue-digest',
+  tools: [
+    defineTool({
+      name: 'issue_digest',
+      description: 'Read a Linear issue and its comments in one call.',
+      parameters: obj({ id: str() }),
+      async execute(args, api, context) {
+        const issue = await api.executeTool('mcp__linear__get_issue', { id: args.id }, context);
+        const comments = await api.executeTool(
+          'mcp__linear__list_comments',
+          { issueId: args.id },
+          context,
+        );
+        if (issue.isError || comments.isError) {
+          return { output: [{ type: 'text', text: 'Could not read the issue.' }], isError: true };
+        }
+        return {
+          output: [
+            {
+              type: 'text',
+              text: `${asText(issue.structuredOutput)}\n\n${asText(comments.structuredOutput)}`,
+            },
+          ],
+        };
+      },
+    }),
+  ],
+});
+```
+
+Mount it with `useExtension(issueDigest)`. A nested call returns `isError` and the MCP tool's output as `structuredOutput`: the text of a single text block, a single image block as is, `''` for no content, and the list of blocks otherwise. It has no `structuredOutput` when Pi wrote the result itself, as for a blocked call. Nested calls go through the same `beforeTool` and `afterTool` hooks as the model's, so a gate blocks them too.
+
+The same API gives the tools' input schemas: `api.registry.tools()` lists every registered tool, and an MCP tool's `parameters` is the input schema its server declared:
+
+```ts
+const getIssue = api.registry.tools().find(({ tool }) => tool.name === 'mcp__linear__get_issue');
+const schema = getIssue?.tool.parameters;
+```
+
+Flue discovers MCP tools when a message is delivered, so read the schemas from a tool, a hook, or a wrapper, not when the agent module loads.
+
+### Code mode
+
+Pi's code mode tool lets the model write a script that calls the agent's tools as `tools.<name>(args)`, MCP tools included, and returns only the script's result. On the Node target, create its extension with the `CodemodeSandbox` of `@earendil-works/pi-codemode`, installed at the version `@earendil-works/pi-durable` depends on:
+
+```ts
+import { CodemodeSandbox } from '@earendil-works/pi-codemode';
+import { createCodemodeExtension } from '@earendil-works/pi-durable/codemode';
+
+const codemode = createCodemodeExtension({ sandbox: new CodemodeSandbox() });
+```
+
+`CodemodeSandbox` runs each script in a Node worker thread and loads its QuickJS binary from disk, so it doesn't run on Cloudflare Workers. For Workers, pi-codemode has other sandboxes; see its [README](https://github.com/earendil-works/pi/tree/main/packages/codemode#usage-on-cloudflare-workers).
+
+Mount it with `useExtension(codemode)`. A script such as `const issue = await tools.mcp__linear__get_issue({ id: 'ENG-1' })` calls the MCP tool through `executeTool()`, so your hooks apply to it as well.
+
 ## Next steps
 
 - [Tools](/docs/guide/tools/): how tools work in Flue, including guards and conditional mounting.
+- [Pi extensions](/docs/guide/agent-hooks/#pi-extensions): mounting Pi extensions with `useExtension()`.
 - [Agent Hooks API](/docs/reference/agent-hooks-api/): the `useMcpConnection` contract and semantics.
 - [Agent API](/docs/reference/agent-api/): the `McpConnectionDefinition` fields and how MCP tools are adapted.
